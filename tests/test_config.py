@@ -126,3 +126,80 @@ def test_load_config_raises_when_no_environment_or_config_file(
 
     with pytest.raises(FileNotFoundError):
         odoo_client_module.load_config()
+
+
+# --- Multi-server profile tests ---
+
+
+def test_load_profiles_returns_none_for_single_server_config(odoo_client_module):
+    config = {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin"}
+    assert odoo_client_module.load_profiles(config) is None
+
+
+def test_load_profiles_returns_none_when_no_servers_key(odoo_client_module):
+    config = {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin", "transport": "xmlrpc"}
+    assert odoo_client_module.load_profiles(config) is None
+
+
+def test_load_profiles_parses_multi_server_config(odoo_client_module):
+    config = {
+        "servers": {
+            "local": {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin"},
+            "staging": {"url": "https://staging.example.com", "db": "staging", "username": "api", "api_key": "key-1", "transport": "json2", "readonly": True},
+        },
+        "default_server": "local",
+    }
+    profiles, default = odoo_client_module.load_profiles(config)
+    assert default == "local"
+    assert set(profiles.keys()) == {"local", "staging"}
+    assert profiles["staging"]["readonly"] is True
+
+
+def test_load_profiles_default_falls_back_to_first_alphabetically(odoo_client_module):
+    config = {
+        "servers": {
+            "zebra": {"url": "http://z", "db": "z", "username": "z", "password": "z"},
+            "alpha": {"url": "http://a", "db": "a", "username": "a", "password": "a"},
+        },
+    }
+    _, default = odoo_client_module.load_profiles(config)
+    assert default == "alpha"
+
+
+def test_load_profiles_env_var_overrides_config_default(monkeypatch, odoo_client_module):
+    monkeypatch.setenv("ODOO_DEFAULT_SERVER", "staging")
+    config = {
+        "servers": {
+            "local": {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin"},
+            "staging": {"url": "https://staging.example.com", "db": "staging", "username": "api", "api_key": "key-1"},
+        },
+        "default_server": "local",
+    }
+    _, default = odoo_client_module.load_profiles(config)
+    assert default == "staging"
+
+
+def test_load_profiles_raises_on_empty_servers(odoo_client_module):
+    with pytest.raises(ValueError, match="empty"):
+        odoo_client_module.load_profiles({"servers": {}})
+
+
+def test_load_profiles_raises_on_missing_required_fields(odoo_client_module):
+    config = {"servers": {"bad": {"url": "http://x"}}}
+    with pytest.raises(ValueError, match="missing required fields"):
+        odoo_client_module.load_profiles(config)
+
+
+def test_load_profiles_raises_on_missing_auth(odoo_client_module):
+    config = {"servers": {"bad": {"url": "http://x", "db": "x", "username": "x"}}}
+    with pytest.raises(ValueError, match="password.*api_key"):
+        odoo_client_module.load_profiles(config)
+
+
+def test_load_profiles_raises_on_invalid_default_server(odoo_client_module):
+    config = {
+        "servers": {"local": {"url": "http://x", "db": "x", "username": "x", "password": "x"}},
+        "default_server": "nonexistent",
+    }
+    with pytest.raises(ValueError, match="nonexistent.*not found"):
+        odoo_client_module.load_profiles(config)

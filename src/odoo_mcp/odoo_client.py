@@ -749,3 +749,53 @@ def get_odoo_client() -> OdooClient:
 def parse_bool(value: str) -> bool:
     """Parse common environment/config boolean values."""
     return value.strip().lower() in ["1", "true", "yes", "on"]
+
+
+# --- Multi-server profile support ---
+
+PROFILE_REQUIRED_FIELDS = {"url", "db", "username"}
+PROFILE_AUTH_FIELDS = {"password", "api_key"}
+
+
+def load_profiles(
+    config: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], str] | None:
+    """Parse multi-server profiles from a config dict.
+
+    Returns ``(profiles, default_server)`` when the config contains a
+    ``servers`` key, or ``None`` for single-server mode.
+    """
+    servers = config.get("servers")
+    if not isinstance(servers, dict):
+        return None
+
+    if not servers:
+        raise ValueError("'servers' config is present but empty")
+
+    profiles: dict[str, dict[str, Any]] = {}
+    for name, profile in servers.items():
+        if not isinstance(profile, dict):
+            raise ValueError(f"Profile '{name}' must be a dict")
+        missing = PROFILE_REQUIRED_FIELDS - profile.keys()
+        if missing:
+            raise ValueError(
+                f"Profile '{name}' is missing required fields: {', '.join(sorted(missing))}"
+            )
+        has_auth = bool(profile.get("password") or profile.get("api_key"))
+        if not has_auth:
+            raise ValueError(
+                f"Profile '{name}' requires 'password' or 'api_key'"
+            )
+        profiles[name] = dict(profile)
+
+    # Resolve default server: env var > config key > first alphabetically
+    default = os.environ.get("ODOO_DEFAULT_SERVER") or config.get("default_server")
+    if default and default not in profiles:
+        raise ValueError(
+            f"default_server '{default}' not found in profiles: "
+            f"{', '.join(sorted(profiles))}"
+        )
+    if not default:
+        default = sorted(profiles)[0]
+
+    return profiles, default

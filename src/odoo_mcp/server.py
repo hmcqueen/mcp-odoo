@@ -36,7 +36,7 @@ from .diagnostics import (
     sanitize_odoo_error,
     upgrade_risk_report as build_upgrade_risk_report,
 )
-from .odoo_client import OdooClient, get_odoo_client
+from .odoo_client import OdooClient, get_odoo_client, load_config, load_profiles
 
 MODEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$")
 METHOD_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
@@ -46,7 +46,15 @@ WRITE_APPROVAL_TTL_SECONDS = 10 * 60
 
 @dataclass
 class AppContext:
-    """Application context with lazy Odoo client access."""
+    """Application context with lazy Odoo client access.
+
+    In single-server mode (no ``servers`` key in config), the legacy
+    ``odoo_factory`` / ``odoo`` property path works exactly as before.
+
+    In multi-server mode, ``get_client(name)`` lazily creates per-profile
+    ``OdooClient`` instances and ``get_schema_cache(name)`` returns
+    per-profile schema caches.
+    """
 
     odoo_factory: Callable[[], OdooClient] = field(
         default_factory=lambda: get_odoo_client
@@ -55,12 +63,92 @@ class AppContext:
     schema_cache: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     write_approvals: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
+    # Multi-server fields (None = single-server mode)
+    _profiles: Dict[str, Dict[str, Any]] | None = None
+    _default_server: str | None = None
+    _clients: Dict[str, OdooClient] = field(default_factory=dict)
+    _schema_caches: Dict[str, Dict[str, Dict[str, Any]]] = field(
+        default_factory=dict
+    )
+
     @property
     def odoo(self) -> OdooClient:
         """Resolve the Odoo client only when a live Odoo tool needs it."""
+        if self._profiles is not None:
+            return self.get_client(None)
         if self._odoo is None:
             self._odoo = self.odoo_factory()
         return self._odoo
+
+    @property
+    def multi_server(self) -> bool:
+        return self._profiles is not None
+
+    def _resolve_server(self, server: str | None) -> str:
+        """Resolve a server name, raising on unknown profiles."""
+        if self._profiles is None:
+            raise ValueError("multi-server mode is not configured")
+        name = server or self._default_server
+        if name is None or name not in self._profiles:
+            available = ", ".join(sorted(self._profiles))
+            raise ValueError(
+                f"Unknown server '{name}'. Available profiles: {available}"
+            )
+        return name
+
+    def get_client(self, server: str | None) -> OdooClient:
+        """Return a lazily-created OdooClient for the named profile."""
+        if self._profiles is None:
+            # Single-server mode — ignore server param
+            if self._odoo is None:
+                self._odoo = self.odoo_factory()
+            return self._odoo
+        name = self._resolve_server(server)
+        if name not in self._clients:
+            profile = self._profiles[name]
+            from .odoo_client import normalize_transport, parse_bool
+
+            transport = normalize_transport(profile.get("transport", "xmlrpc"))
+            self._clients[name] = OdooClient(
+                url=profile["url"],
+                db=profile["db"],
+                username=profile["username"],
+                password=profile.get("password", ""),
+                transport=transport,
+                api_key=profile.get("api_key"),
+                json2_database_header=parse_bool(
+                    str(profile.get("json2_database_header", "1"))
+                ),
+            )
+        return self._clients[name]
+
+    def get_schema_cache(self, server: str | None) -> Dict[str, Dict[str, Any]]:
+        """Return the per-server schema cache."""
+        if self._profiles is None:
+            return self.schema_cache
+        name = self._resolve_server(server)
+        if name not in self._schema_caches:
+            self._schema_caches[name] = {}
+        return self._schema_caches[name]
+
+    def is_readonly(self, server: str | None) -> bool:
+        """Return whether the resolved profile is marked readonly."""
+        if self._profiles is None:
+            return False
+        name = self._resolve_server(server)
+        return bool(self._profiles[name].get("readonly"))
+
+    def server_names(self) -> List[str]:
+        """Return sorted profile names, or empty for single-server mode."""
+        if self._profiles is None:
+            return []
+        return sorted(self._profiles)
+
+    def resolved_server_name(self, server: str | None) -> str | None:
+        """Return the resolved server name, or None in single-server mode."""
+        if self._profiles is None:
+            return None
+        return self._resolve_server(server)
 
 
 @asynccontextmanager
@@ -68,7 +156,17 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     """
     Application lifespan for initialization and cleanup
     """
-    yield AppContext()
+    ctx = AppContext()
+    try:
+        config = load_config()
+        result = load_profiles(config)
+        if result is not None:
+            profiles, default = result
+            ctx._profiles = profiles
+            ctx._default_server = default
+    except FileNotFoundError:
+        pass
+    yield ctx
 
 
 # Create MCP server
@@ -421,7 +519,9 @@ def mcp_surface_counts() -> Dict[str, int]:
     }
 
 
-def register_write_approval(app_context: AppContext, report: Dict[str, Any]) -> bool:
+def register_write_approval(
+    app_context: AppContext, report: Dict[str, Any], server: str | None = None
+) -> bool:
     """Persist validated write approvals inside the current server lifespan."""
     approval = report.get("approval")
     if not report.get("success") or not isinstance(approval, dict):
@@ -435,6 +535,7 @@ def register_write_approval(app_context: AppContext, report: Dict[str, Any]) -> 
         "payload": write_approval_payload(approval),
         "validated_at": now,
         "expires_at": now + WRITE_APPROVAL_TTL_SECONDS,
+        "server": app_context.resolved_server_name(server),
     }
     approval["validated_at"] = now
     approval["expires_at"] = now + WRITE_APPROVAL_TTL_SECONDS
@@ -442,7 +543,7 @@ def register_write_approval(app_context: AppContext, report: Dict[str, Any]) -> 
 
 
 def require_validated_write_approval(
-    app_context: AppContext, approval: Dict[str, Any]
+    app_context: AppContext, approval: Dict[str, Any], server: str | None = None
 ) -> Dict[str, Any] | None:
     """Return a server-side validation record or None when it is missing/expired."""
     token = str(approval.get("token", ""))
@@ -451,6 +552,10 @@ def require_validated_write_approval(
         return None
     if time.time() > float(record.get("expires_at", 0)):
         app_context.write_approvals.pop(token, None)
+        return None
+    # Cross-server token reuse check
+    resolved = app_context.resolved_server_name(server)
+    if record.get("server") != resolved:
         return None
     return record
 
@@ -756,6 +861,7 @@ def inspect_model_relationships(
     include_readonly: bool = True,
     include_computed: bool = True,
     use_live_metadata: bool = True,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Summarize relationship fields using provided metadata or bounded fields_get.
@@ -767,7 +873,8 @@ def inspect_model_relationships(
         if fields_metadata is None and use_live_metadata:
             metadata_source = "server"
             try:
-                odoo = ctx.request_context.lifespan_context.odoo
+                app_context = ctx.request_context.lifespan_context
+                odoo = app_context.get_client(server)
                 fields_metadata = odoo.get_model_fields(model)
                 if "error" in fields_metadata:
                     metadata_error = str(fields_metadata["error"])
@@ -805,6 +912,7 @@ def diagnose_access(
     expected_count: Optional[int] = None,
     include_rules: bool = True,
     limit: int = 50,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Inspect readable ACL/rule metadata for the current Odoo credential.
@@ -828,7 +936,8 @@ def diagnose_access(
             else normalized_domain
         )
 
-        odoo = ctx.request_context.lifespan_context.odoo
+        app_context = ctx.request_context.lifespan_context
+        odoo = app_context.get_client(server)
         metadata_errors: list[Dict[str, Any]] = []
 
         model_rows, error = _safe_odoo_read(
@@ -1149,11 +1258,13 @@ def get_odoo_profile(
     ctx: Context,
     include_modules: bool = True,
     module_limit: int = 100,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return server, user-context, transport, and installed-module metadata."""
     try:
         module_limit = clamp_limit(module_limit, maximum=500)
-        odoo = ctx.request_context.lifespan_context.odoo
+        app_context = ctx.request_context.lifespan_context
+        odoo = app_context.get_client(server)
         if include_modules:
             profile = odoo.get_profile(module_limit=module_limit)
         else:
@@ -1196,6 +1307,7 @@ def schema_catalog(
     include_fields: bool = False,
     refresh: bool = False,
     limit: int = 50,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return a cached catalog of model names, labels, and optional fields."""
     try:
@@ -1205,6 +1317,7 @@ def schema_catalog(
                 validate_model_name(model_name)
 
         app_context = ctx.request_context.lifespan_context
+        cache = app_context.get_schema_cache(server)
         cache_key = json.dumps(
             {
                 "query": query,
@@ -1214,12 +1327,12 @@ def schema_catalog(
             },
             sort_keys=True,
         )
-        if not refresh and cache_key in app_context.schema_cache:
-            cached = dict(app_context.schema_cache[cache_key])
+        if not refresh and cache_key in cache:
+            cached = dict(cache[cache_key])
             cached["metadata_used"] = {**cached["metadata_used"], "cache_hit": True}
             return cached
 
-        odoo = app_context.odoo
+        odoo = app_context.get_client(server)
         raw_models = odoo.get_models()
         if "error" in raw_models:
             return {
@@ -1268,7 +1381,7 @@ def schema_catalog(
                 "cache_hit": False,
             },
         }
-        app_context.schema_cache[cache_key] = dict(report)
+        app_context.get_schema_cache(server)[cache_key] = dict(report)
         return report
     except Exception as e:
         return {"success": False, "tool": "schema_catalog", "error": str(e)}
@@ -1314,16 +1427,16 @@ def validate_write(
     context: Optional[Dict[str, Any]] = None,
     fields_metadata: Optional[Dict[str, Any]] = None,
     use_live_metadata: bool = True,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Validate write shape and return an approval payload when safe."""
     try:
         validate_model_name(model)
+        app_context = ctx.request_context.lifespan_context
         metadata_source = "input" if fields_metadata is not None else "none"
         if fields_metadata is None and use_live_metadata:
             metadata_source = "server"
-            fields_metadata = (
-                ctx.request_context.lifespan_context.odoo.get_model_fields(model)
-            )
+            fields_metadata = app_context.get_client(server).get_model_fields(model)
             if "error" in fields_metadata:
                 return {
                     "success": False,
@@ -1359,7 +1472,7 @@ def validate_write(
         )
         if trusted_live_metadata:
             stored = register_write_approval(
-                ctx.request_context.lifespan_context, report
+                app_context, report, server=server
             )
             report["approval_status"] = {
                 "stored": stored,
@@ -1389,6 +1502,7 @@ def execute_approved_write(
     ctx: Context,
     approval: Dict[str, Any],
     confirm: bool = False,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute create/write/unlink only after token, confirm, and env gates pass."""
     try:
@@ -1401,7 +1515,19 @@ def execute_approved_write(
                 "expected_token": expected_token,
             }
         app_context = ctx.request_context.lifespan_context
-        validation_record = require_validated_write_approval(app_context, approval)
+        if app_context.is_readonly(server):
+            resolved = app_context.resolved_server_name(server)
+            return {
+                "success": False,
+                "tool": "execute_approved_write",
+                "error": (
+                    f"Profile '{resolved}' is readonly. Writes are blocked "
+                    "on readonly profiles regardless of ODOO_MCP_ENABLE_WRITES."
+                ),
+            }
+        validation_record = require_validated_write_approval(
+            app_context, approval, server=server
+        )
         if validation_record is None:
             return {
                 "success": False,
@@ -1447,7 +1573,9 @@ def execute_approved_write(
         else:
             args = [record_ids]
 
-        result = app_context.odoo.execute_method(model, operation, *args, **kwargs)
+        result = app_context.get_client(server).execute_method(
+            model, operation, *args, **kwargs
+        )
         app_context.write_approvals.pop(str(approval.get("token", "")), None)
         return {
             "success": True,
@@ -1514,13 +1642,15 @@ def business_pack_report(
     ctx: Context,
     pack: str,
     use_live_metadata: bool = True,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Summarize a domain pack such as sales, crm, inventory, accounting, or hr."""
     try:
         available_models: List[str] | None = None
         installed_modules: List[str] | None = None
         if use_live_metadata:
-            odoo = ctx.request_context.lifespan_context.odoo
+            app_context = ctx.request_context.lifespan_context
+            odoo = app_context.get_client(server)
             models_report = odoo.get_models()
             if "error" not in models_report:
                 available_models = list(models_report.get("model_names", []))
@@ -1569,6 +1699,7 @@ def execute_method(
     method: str,
     args: Optional[List[Any]] = None,
     kwargs: Optional[Dict[str, Any]] = None,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a custom method on an Odoo model
@@ -1595,6 +1726,21 @@ def execute_method(
                 "error": (
                     "Direct execute_method blocks create/write/unlink. Use "
                     "preview_write -> validate_write -> execute_approved_write."
+                ),
+            }
+        # Readonly profile enforcement
+        app_context = ctx.request_context.lifespan_context
+        if app_context.is_readonly(server) and safety["safety"] in {
+            "destructive",
+            "side_effect",
+            "unknown",
+        }:
+            resolved = app_context.resolved_server_name(server)
+            return {
+                "success": False,
+                "error": (
+                    f"Profile '{resolved}' is readonly. Destructive and "
+                    "side-effect methods are blocked on readonly profiles."
                 ),
             }
         review_required = safety["safety"] in {"side_effect", "unknown"}
@@ -1629,7 +1775,7 @@ def execute_method(
                 normalized_args[0] = normalize_domain_input(normalized_args[0])
                 args = normalized_args
 
-        odoo = ctx.request_context.lifespan_context.odoo
+        odoo = ctx.request_context.lifespan_context.get_client(server)
         result = odoo.execute_method(model, method, *args, **kwargs)
         return {"success": True, "result": result}
     except Exception as e:
@@ -1645,14 +1791,15 @@ def list_models(
     ctx: Context,
     query: Optional[str] = None,
     limit: int = 100,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     List available Odoo model technical names and display names.
 
     Prefer this read-only tool over execute_method when discovering models.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
     try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
         limit = clamp_limit(limit, maximum=500)
         models = odoo.get_models()
         if "error" in models:
@@ -1691,14 +1838,15 @@ def get_model_fields(
     ctx: Context,
     model: str,
     field_names: Optional[List[str]] = None,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Read field definitions for a model.
 
     Prefer this read-only tool over execute_method for model introspection.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
     try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
         validate_model_name(model)
         fields = odoo.get_model_fields(model)
         if "error" in fields:
@@ -1723,6 +1871,7 @@ def search_records(
     limit: int = 10,
     offset: int = 0,
     order: Optional[str] = None,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Search and read records with bounded read-only semantics.
@@ -1730,8 +1879,8 @@ def search_records(
     Domain accepts standard Odoo domain arrays, a JSON string, or
     {"conditions": [{"field": ..., "operator": ..., "value": ...}]}.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
     try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
         validate_model_name(model)
         limit = clamp_limit(limit)
         if offset < 0:
@@ -1759,12 +1908,13 @@ def read_record(
     model: str,
     record_id: int,
     fields: Optional[List[str]] = None,
+    server: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Read one record by ID with bounded read-only semantics.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
     try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
         validate_model_name(model)
         if record_id < 1:
             raise ValueError("record_id must be greater than 0")
@@ -1788,6 +1938,7 @@ def search_employee(
     ctx: Context,
     name: str,
     limit: int = 20,
+    server: Optional[str] = None,
 ) -> SearchEmployeeResponse:
     """
     Search for employees by name using Odoo's name_search method.
@@ -1799,14 +1950,14 @@ def search_employee(
     Returns:
         SearchEmployeeResponse containing results or error information.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
-    model = "hr.employee"
-    method = "name_search"
-
-    args: List[Any] = []
-    kwargs: Dict[str, Any] = {"name": name, "limit": limit}
-
     try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
+        model = "hr.employee"
+        method = "name_search"
+
+        args: List[Any] = []
+        kwargs: Dict[str, Any] = {"name": name, "limit": limit}
+
         result = odoo.execute_method(model, method, *args, **kwargs)
         parsed_result = [
             EmployeeSearchResult(id=item[0], name=item[1]) for item in result
@@ -1826,6 +1977,7 @@ def search_holidays(
     start_date: str,
     end_date: str,
     employee_id: Optional[int] = None,
+    server: Optional[str] = None,
 ) -> SearchHolidaysResponse:
     """
     Searches for holidays within a specified date range.
@@ -1838,7 +1990,10 @@ def search_holidays(
     Returns:
         SearchHolidaysResponse:  Object containing the search results.
     """
-    odoo = ctx.request_context.lifespan_context.odoo
+    try:
+        odoo = ctx.request_context.lifespan_context.get_client(server)
+    except ValueError as e:
+        return SearchHolidaysResponse(success=False, error=str(e))
 
     # Validate date format using datetime
     try:
@@ -1881,6 +2036,44 @@ def search_holidays(
 
     except Exception as e:
         return SearchHolidaysResponse(success=False, error=str(e))
+
+
+@mcp.tool(
+    description="List available server profiles and their metadata",
+    annotations=READ_ONLY_TOOL,
+    structured_output=True,
+)
+def list_servers(ctx: Context) -> Dict[str, Any]:
+    """Discover available server profiles without exposing credentials."""
+    app_context = ctx.request_context.lifespan_context
+    if not app_context.multi_server:
+        return {
+            "success": True,
+            "tool": "list_servers",
+            "mode": "single",
+            "profiles": [],
+            "note": "Single-server mode; the server parameter on tools is ignored.",
+        }
+    profiles = []
+    for name in app_context.server_names():
+        cfg = app_context._profiles[name]  # type: ignore[index]
+        profiles.append(
+            {
+                "name": name,
+                "url": cfg.get("url"),
+                "database": cfg.get("db"),
+                "transport": cfg.get("transport", "xmlrpc"),
+                "readonly": bool(cfg.get("readonly")),
+                "is_default": name == app_context._default_server,
+                "connected": name in app_context._clients,
+            }
+        )
+    return {
+        "success": True,
+        "tool": "list_servers",
+        "mode": "multi",
+        "profiles": profiles,
+    }
 
 
 # ----- MCP Prompts -----

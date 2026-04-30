@@ -34,6 +34,19 @@ class FakeLife:
         self.odoo = odoo
         self.schema_cache = {}
         self.write_approvals = {}
+        self.multi_server = False
+
+    def get_client(self, server=None):
+        return self.odoo
+
+    def get_schema_cache(self, server=None):
+        return self.schema_cache
+
+    def is_readonly(self, server=None):
+        return False
+
+    def resolved_server_name(self, server=None):
+        return None
 
 
 def test_server_import_initializes_fastmcp_with_current_sdk_without_lifespan():
@@ -79,9 +92,10 @@ def test_server_registers_expected_tools_and_resources_without_lifespan():
         "build_domain",
         "business_pack_report",
         "health_check",
+        "list_servers",
     }
     assert expected_tools <= tools
-    assert len(tools) == 22
+    assert len(tools) == 23
     assert "odoo://models" in resources
     assert {
         "odoo://model/{model_name}",
@@ -736,7 +750,7 @@ def test_profile_health_and_prompts_are_available():
 
     health = call_tool_json(server, "health_check", {})
     assert health["success"] is True
-    assert health["server"]["tool_count"] == 22
+    assert health["server"]["tool_count"] == 23
     assert health["runtime"]["broad_unknown_method_mode"]["enabled"] is False
 
     prompt = asyncio.run(
@@ -901,3 +915,327 @@ def test_diagnose_access_survives_record_rule_read_failure():
     assert report["access"]["granting_count"] == 1
     assert report["metadata_errors"][0]["stage"] == "ir.rule"
     assert "metadata_access_unavailable" in codes
+
+
+# --- Multi-server profile tests ---
+
+
+class FakeMultiLife:
+    """AppContext-like object for multi-server tests."""
+
+    def __init__(self, clients, default="local", profiles=None):
+        self._clients = clients
+        self._default = default
+        self._profiles = profiles or {
+            name: {"url": f"http://{name}", "db": name, "username": "admin",
+                   "password": "admin", "readonly": name == "production"}
+            for name in clients
+        }
+        self.write_approvals = {}
+        self._schema_caches = {}
+
+    @property
+    def multi_server(self):
+        return True
+
+    def get_client(self, server=None):
+        name = server or self._default
+        if name not in self._clients:
+            available = ", ".join(sorted(self._clients))
+            raise ValueError(f"Unknown server '{name}'. Available profiles: {available}")
+        return self._clients[name]
+
+    def get_schema_cache(self, server=None):
+        name = server or self._default
+        if name not in self._schema_caches:
+            self._schema_caches[name] = {}
+        return self._schema_caches[name]
+
+    def is_readonly(self, server=None):
+        name = server or self._default
+        return bool(self._profiles.get(name, {}).get("readonly"))
+
+    def resolved_server_name(self, server=None):
+        return server or self._default
+
+    def server_names(self):
+        return sorted(self._profiles)
+
+    @property
+    def _default_server(self):
+        return self._default
+
+
+class FakeMultiCtx:
+    def __init__(self, life):
+        self.request_context = FakeRequest(life)
+
+
+def test_multi_server_list_models_targets_named_server():
+    server = importlib.import_module("odoo_mcp.server")
+    calls = {}
+
+    class LocalClient:
+        def get_models(self):
+            calls["local"] = True
+            return {"model_names": ["res.partner"], "models_details": {"res.partner": {"name": "Contact"}}}
+
+    class StagingClient:
+        def get_models(self):
+            calls["staging"] = True
+            return {"model_names": ["sale.order"], "models_details": {"sale.order": {"name": "Sales Order"}}}
+
+    life = FakeMultiLife({"local": LocalClient(), "staging": StagingClient()})
+    ctx = FakeMultiCtx(life)
+
+    local_result = server.list_models(ctx, server="local")
+    assert local_result["success"] is True
+    assert local_result["result"][0]["model"] == "res.partner"
+    assert "local" in calls
+
+    staging_result = server.list_models(ctx, server="staging")
+    assert staging_result["success"] is True
+    assert staging_result["result"][0]["model"] == "sale.order"
+    assert "staging" in calls
+
+
+def test_multi_server_unknown_profile_returns_error():
+    server = importlib.import_module("odoo_mcp.server")
+
+    class DummyClient:
+        def get_models(self):
+            return {"model_names": [], "models_details": {}}
+
+    life = FakeMultiLife({"local": DummyClient()})
+    ctx = FakeMultiCtx(life)
+
+    result = server.list_models(ctx, server="nonexistent")
+    assert result["success"] is False
+    assert "nonexistent" in result["error"]
+    assert "local" in result["error"]
+
+
+def test_multi_server_readonly_blocks_execute_method_side_effects(monkeypatch):
+    server = importlib.import_module("odoo_mcp.server")
+    monkeypatch.setenv("ODOO_MCP_ALLOW_UNKNOWN_METHODS", "1")
+
+    class FakeClient:
+        def execute_method(self, *args, **kwargs):
+            raise AssertionError("readonly should block before client call")
+
+    life = FakeMultiLife({"production": FakeClient()}, default="production")
+    ctx = FakeMultiCtx(life)
+
+    result = server.execute_method(ctx, "sale.order", "action_confirm", args=[[7]], server="production")
+    assert result["success"] is False
+    assert "readonly" in result["error"]
+    assert "production" in result["error"]
+
+
+def test_multi_server_readonly_blocks_execute_approved_write(monkeypatch):
+    server = importlib.import_module("odoo_mcp.server")
+    monkeypatch.setenv("ODOO_MCP_ENABLE_WRITES", "1")
+
+    class FakeClient:
+        def get_model_fields(self, model):
+            return {"name": {"type": "char", "readonly": False}}
+
+        def execute_method(self, *args, **kwargs):
+            raise AssertionError("readonly should block before execution")
+
+    life = FakeMultiLife({"production": FakeClient()}, default="production")
+    ctx = FakeMultiCtx(life)
+
+    preview = server.preview_write("res.partner", "write", values={"name": "Ada"}, record_ids=[7])
+    result = server.execute_approved_write(ctx, preview["approval"], confirm=True, server="production")
+    assert result["success"] is False
+    assert "readonly" in result["error"]
+
+
+def test_multi_server_readonly_allows_read_operations():
+    server = importlib.import_module("odoo_mcp.server")
+
+    class FakeClient:
+        def execute_method(self, model, method, *args, **kwargs):
+            return [{"id": 7, "name": "Ada"}]
+
+        def search_read(self, **kwargs):
+            return [{"id": 7, "name": "Ada"}]
+
+    life = FakeMultiLife({"production": FakeClient()}, default="production")
+    ctx = FakeMultiCtx(life)
+
+    result = server.execute_method(ctx, "res.partner", "search_read", args=[[]], server="production")
+    assert result["success"] is True
+
+
+def test_multi_server_schema_cache_is_per_server():
+    server = importlib.import_module("odoo_mcp.server")
+
+    class FakeClient:
+        def __init__(self, models):
+            self._models = models
+
+        def get_models(self):
+            return {"model_names": self._models, "models_details": {m: {"name": m} for m in self._models}}
+
+        def get_model_fields(self, model):
+            return {"name": {"type": "char"}}
+
+    life = FakeMultiLife({
+        "local": FakeClient(["res.partner"]),
+        "staging": FakeClient(["sale.order"]),
+    })
+    ctx = FakeMultiCtx(life)
+
+    local_result = server.schema_catalog(ctx, include_fields=True, server="local")
+    staging_result = server.schema_catalog(ctx, include_fields=True, server="staging")
+
+    assert local_result["result"][0]["model"] == "res.partner"
+    assert staging_result["result"][0]["model"] == "sale.order"
+
+    # Verify caches are separate
+    local_cache = life.get_schema_cache("local")
+    staging_cache = life.get_schema_cache("staging")
+    assert len(local_cache) == 1
+    assert len(staging_cache) == 1
+
+
+def test_multi_server_write_approval_scoped_to_server(monkeypatch):
+    server = importlib.import_module("odoo_mcp.server")
+    monkeypatch.setenv("ODOO_MCP_ENABLE_WRITES", "1")
+
+    class FakeClient:
+        def get_model_fields(self, model):
+            return {"name": {"type": "char", "readonly": False}}
+
+        def execute_method(self, *args, **kwargs):
+            return True
+
+    local_client = FakeClient()
+    staging_client = FakeClient()
+    profiles = {
+        "local": {"url": "http://local", "db": "local", "username": "admin", "password": "admin"},
+        "staging": {"url": "http://staging", "db": "staging", "username": "admin", "password": "admin"},
+    }
+    life = FakeMultiLife({"local": local_client, "staging": staging_client}, profiles=profiles)
+    ctx = FakeMultiCtx(life)
+
+    # Validate on local
+    validation = server.validate_write(
+        ctx, "res.partner", "write", values={"name": "Ada"}, record_ids=[7], server="local"
+    )
+    assert validation["success"] is True
+    assert validation["approval_status"]["stored"] is True
+
+    # Execute on local — should succeed
+    result = server.execute_approved_write(ctx, validation["approval"], confirm=True, server="local")
+    assert result["success"] is True
+
+    # Validate again on local for cross-server test
+    validation2 = server.validate_write(
+        ctx, "res.partner", "write", values={"name": "Ada"}, record_ids=[7], server="local"
+    )
+    assert validation2["approval_status"]["stored"] is True
+
+    # Try to execute on staging — should fail (cross-server token reuse)
+    cross_server = server.execute_approved_write(ctx, validation2["approval"], confirm=True, server="staging")
+    assert cross_server["success"] is False
+    assert "validated" in cross_server["error"]
+
+
+def test_list_servers_single_server_mode():
+    server = importlib.import_module("odoo_mcp.server")
+
+    life = FakeLife(None)
+    life.multi_server = False
+    ctx = FakeCtx(life)
+
+    result = server.list_servers(ctx)
+    assert result["success"] is True
+    assert result["mode"] == "single"
+    assert result["profiles"] == []
+
+
+def test_list_servers_multi_server_mode():
+    server = importlib.import_module("odoo_mcp.server")
+
+    class DummyClient:
+        pass
+
+    profiles = {
+        "local": {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin"},
+        "production": {"url": "https://odoo.example.com", "db": "prod", "username": "api", "api_key": "key", "transport": "json2", "readonly": True},
+    }
+    life = FakeMultiLife({"local": DummyClient()}, profiles=profiles)
+    ctx = FakeMultiCtx(life)
+
+    result = server.list_servers(ctx)
+    assert result["success"] is True
+    assert result["mode"] == "multi"
+    assert len(result["profiles"]) == 2
+
+    by_name = {p["name"]: p for p in result["profiles"]}
+    assert by_name["local"]["is_default"] is True
+    assert by_name["local"]["readonly"] is False
+    assert by_name["local"]["connected"] is True
+    assert by_name["production"]["readonly"] is True
+    assert by_name["production"]["connected"] is False
+    # Verify no credentials leaked
+    for profile in result["profiles"]:
+        assert "password" not in profile
+        assert "api_key" not in profile
+
+
+def test_list_servers_tool_has_readonly_annotation():
+    server = importlib.import_module("odoo_mcp.server")
+
+    tools = {
+        tool.name: tool.model_dump() for tool in asyncio.run(server.mcp.list_tools())
+    }
+    assert tools["list_servers"]["annotations"]["readOnlyHint"] is True
+    assert tools["list_servers"]["annotations"]["destructiveHint"] is False
+
+
+def test_app_context_single_server_backward_compat():
+    server = importlib.import_module("odoo_mcp.server")
+
+    class FakeClient:
+        pass
+
+    ctx = server.AppContext(odoo_factory=FakeClient)
+    assert ctx.multi_server is False
+    assert ctx.server_names() == []
+    assert ctx.is_readonly(None) is False
+    assert ctx.resolved_server_name(None) is None
+    # get_client in single-server mode ignores server param
+    client = ctx.get_client(None)
+    assert isinstance(client, FakeClient)
+    assert ctx.get_client("anything") is client  # same instance
+
+
+def test_app_context_multi_server_lazy_client_creation():
+    server = importlib.import_module("odoo_mcp.server")
+
+    profiles = {
+        "local": {"url": "http://localhost:8069", "db": "dev", "username": "admin", "password": "admin"},
+        "staging": {"url": "https://staging.example.com", "db": "staging", "username": "api", "api_key": "key-1", "transport": "json2"},
+    }
+    ctx = server.AppContext()
+    ctx._profiles = profiles
+    ctx._default_server = "local"
+
+    assert ctx.multi_server is True
+    assert ctx.server_names() == ["local", "staging"]
+    assert ctx.is_readonly(None) is False
+    assert ctx.resolved_server_name(None) == "local"
+    assert ctx.resolved_server_name("staging") == "staging"
+
+    # Unknown profile raises
+    try:
+        ctx.get_client("nonexistent")
+    except ValueError as exc:
+        assert "nonexistent" in str(exc)
+        assert "local" in str(exc)
+    else:
+        raise AssertionError("unknown profile should raise ValueError")
