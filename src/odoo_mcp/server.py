@@ -41,6 +41,8 @@ from .odoo_client import OdooClient, get_odoo_client, load_config, load_profiles
 MODEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$")
 METHOD_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 MAX_SEARCH_LIMIT = 100
+MAX_SCHEMA_CACHE_ENTRIES = 100
+MAX_WRITE_APPROVALS = 50
 WRITE_APPROVAL_TTL_SECONDS = 10 * 60
 
 
@@ -123,13 +125,18 @@ class AppContext:
         return self._clients[name]
 
     def get_schema_cache(self, server: str | None) -> Dict[str, Dict[str, Any]]:
-        """Return the per-server schema cache."""
+        """Return the per-server schema cache, evicting oldest entries at cap."""
         if self._profiles is None:
-            return self.schema_cache
-        name = self._resolve_server(server)
-        if name not in self._schema_caches:
-            self._schema_caches[name] = {}
-        return self._schema_caches[name]
+            cache = self.schema_cache
+        else:
+            name = self._resolve_server(server)
+            if name not in self._schema_caches:
+                self._schema_caches[name] = {}
+            cache = self._schema_caches[name]
+        # Evict oldest entries when over cap
+        while len(cache) > MAX_SCHEMA_CACHE_ENTRIES:
+            cache.pop(next(iter(cache)))
+        return cache
 
     def is_readonly(self, server: str | None) -> bool:
         """Return whether the resolved profile is marked readonly."""
@@ -166,6 +173,13 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
             ctx._default_server = default
     except FileNotFoundError:
         pass
+    except ValueError as exc:
+        import sys
+
+        print(
+            f"Warning: multi-server profile config error: {exc}",
+            file=sys.stderr,
+        )
     yield ctx
 
 
@@ -530,6 +544,16 @@ def register_write_approval(
     if not token:
         return False
     now = time.time()
+    # Sweep expired entries to prevent unbounded growth
+    expired = [
+        k for k, v in app_context.write_approvals.items()
+        if now > float(v.get("expires_at", 0))
+    ]
+    for k in expired:
+        app_context.write_approvals.pop(k, None)
+    # Evict oldest if still over cap
+    while len(app_context.write_approvals) >= MAX_WRITE_APPROVALS:
+        app_context.write_approvals.pop(next(iter(app_context.write_approvals)))
     app_context.write_approvals[token] = {
         "approval": dict(approval),
         "payload": write_approval_payload(approval),
@@ -1720,15 +1744,7 @@ def execute_method(
         validate_model_name(model)
         validate_method_name(method)
         safety = classify_method_safety(method)
-        if method in DESTRUCTIVE_METHODS:
-            return {
-                "success": False,
-                "error": (
-                    "Direct execute_method blocks create/write/unlink. Use "
-                    "preview_write -> validate_write -> execute_approved_write."
-                ),
-            }
-        # Readonly profile enforcement
+        # Readonly profile enforcement (checked first so agents see the right error)
         app_context = ctx.request_context.lifespan_context
         if app_context.is_readonly(server) and safety["safety"] in {
             "destructive",
@@ -1741,6 +1757,14 @@ def execute_method(
                 "error": (
                     f"Profile '{resolved}' is readonly. Destructive and "
                     "side-effect methods are blocked on readonly profiles."
+                ),
+            }
+        if method in DESTRUCTIVE_METHODS:
+            return {
+                "success": False,
+                "error": (
+                    "Direct execute_method blocks create/write/unlink. Use "
+                    "preview_write -> validate_write -> execute_approved_write."
                 ),
             }
         review_required = safety["safety"] in {"side_effect", "unknown"}

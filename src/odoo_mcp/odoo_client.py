@@ -786,6 +786,10 @@ def load_profiles(
             raise ValueError(
                 f"Profile '{name}' requires 'password' or 'api_key'"
             )
+        if profile.get("transport") == "json2" and not profile.get("api_key"):
+            raise ValueError(
+                f"Profile '{name}' uses json2 transport and requires 'api_key'"
+            )
         profiles[name] = dict(profile)
 
     # Resolve default server: env var > config key > first alphabetically
